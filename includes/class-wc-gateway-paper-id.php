@@ -291,7 +291,7 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
             wp_send_json( array( 'status' => 'error', 'message' => 'Callback token not configured' ), 403 );
         }
         if ( '' === $sent_token || ! hash_equals( $expected_token, $sent_token ) ) {
-            Paper_ID_Helper::log( 'Callback Rejected: header ' . self::CALLBACK_TOKEN_HEADER . ' tidak ada atau tidak cocok.', 'error' );
+            Paper_ID_Helper::log( 'Callback Rejected: header ' . self::CALLBACK_TOKEN_HEADER . ( '' === $sent_token ? ' tidak dikirim.' : ' dikirim tetapi nilainya tidak cocok.' ), 'error' );
             wp_send_json( array( 'status' => 'error', 'message' => 'Invalid callback token' ), 401 );
         }
 
@@ -316,6 +316,8 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
 
         // Extract nested data container if present
         $payload_data = isset( $data['data'] ) && is_array( $data['data'] ) ? $data['data'] : $data;
+        // "Invoice Paid" callbacks put number, status and amount inside an "invoice" object.
+        $invoice_data = isset( $payload_data['invoice'] ) && is_array( $payload_data['invoice'] ) ? $payload_data['invoice'] : array();
 
         // Extract order identifier
         $order_id = 0;
@@ -342,9 +344,11 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
                 isset( $payload_data['number'] ) ? $payload_data['number'] : '',
                 isset( $payload_data['invoice_number'] ) ? $payload_data['invoice_number'] : '',
                 isset( $payload_data['document_number'] ) ? $payload_data['document_number'] : '',
+                isset( $invoice_data['number'] ) ? $invoice_data['number'] : '',
+                isset( $payload_data['ref_id'] ) ? $payload_data['ref_id'] : '',
             );
             foreach ( $number_candidates as $num ) {
-                if ( ! empty( $num ) && preg_match( '/INV\/WC\/(\d+)/i', $num, $matches ) ) {
+                if ( ! empty( $num ) && is_string( $num ) && preg_match( '/INV\/WC\/(\d+)/i', $num, $matches ) ) {
                     $order_id = (int) $matches[1];
                     break;
                 }
@@ -401,6 +405,10 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
                     $payment_status = $data[ $key ];
                     break;
                 }
+                if ( ! empty( $invoice_data[ $key ] ) && is_string( $invoice_data[ $key ] ) ) {
+                    $payment_status = $invoice_data[ $key ];
+                    break;
+                }
                 if ( ! empty( $payload_data[ $key ] ) && is_string( $payload_data[ $key ] ) ) {
                     $payment_status = $payload_data[ $key ];
                     break;
@@ -415,9 +423,24 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
 
         $transaction_id = ! empty( $data['transaction_id'] ) ? sanitize_text_field( $data['transaction_id'] ) : ( ! empty( $payload_data['transaction_id'] ) ? sanitize_text_field( $payload_data['transaction_id'] ) : ( ! empty( $data['payment_id'] ) ? sanitize_text_field( $data['payment_id'] ) : ( ! empty( $payload_data['payment_id'] ) ? sanitize_text_field( $payload_data['payment_id'] ) : '' ) ) );
 
+        if ( '' === $transaction_id && ! empty( $invoice_data['id'] ) && is_string( $invoice_data['id'] ) ) {
+            $transaction_id = sanitize_text_field( $invoice_data['id'] );
+        }
+
         $wc_status = Paper_ID_Helper::map_status( $payment_status );
 
         Paper_ID_Helper::log( "Processing Callback for Order #{$order_id}. Paper Status: {$payment_status} -> WC Status: {$wc_status}", 'info' );
+
+        // An invoice amount that differs from the order total is never auto-approved.
+        $order_total = (int) round( (float) $order->get_total() );
+        if ( 'processing' === $wc_status && isset( $invoice_data['amount'] ) && is_numeric( $invoice_data['amount'] ) && abs( (int) round( (float) $invoice_data['amount'] ) - $order_total ) > 1 ) {
+            $note = sprintf( __( 'Callback Paper.id menyatakan lunas, tetapi nominal invoice (Rp %1$s) tidak sama dengan total pesanan (Rp %2$s). Periksa manual di dashboard Paper.id.', 'paper-id-woocommerce' ), number_format( (float) $invoice_data['amount'], 0, ',', '.' ), number_format( $order_total, 0, ',', '.' ) );
+            Paper_ID_Helper::log( "Callback Hold: Order #{$order_id} nominal tidak cocok.", 'warning' );
+            if ( ! $order->is_paid() ) {
+                $order->update_status( 'on-hold', $note );
+            }
+            wp_send_json( array( 'status' => 'success', 'message' => 'Amount mismatch, order on hold' ), 200 );
+        }
 
         if ( 'processing' === $wc_status ) {
             if ( ! $order->is_paid() ) {
