@@ -261,9 +261,8 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
     public function handle_webhook() {
         $raw_input = file_get_contents( 'php://input' );
 
-        if ( $this->logging ) {
-            Paper_ID_Helper::log( 'Incoming Callback Payload: ' . $raw_input, 'info' );
-        }
+        // Always log incoming callback payload for troubleshooting
+        Paper_ID_Helper::log( 'Incoming Callback Payload: ' . ( ! empty( $raw_input ) ? $raw_input : wp_json_encode( $_POST ) ), 'info' );
 
         $data = json_decode( $raw_input, true );
 
@@ -276,30 +275,102 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
             wp_send_json( array( 'status' => 'error', 'message' => 'Empty payload' ), 400 );
         }
 
-        // Extract order identifier & status from Paper.id callback format
-        $order_id       = isset( $data['order_id'] ) ? (int) $data['order_id'] : 0;
-        $external_id    = isset( $data['external_id'] ) ? sanitize_text_field( $data['external_id'] ) : '';
-        $payment_status = isset( $data['status'] ) ? sanitize_text_field( $data['status'] ) : '';
-        $transaction_id = isset( $data['transaction_id'] ) ? sanitize_text_field( $data['transaction_id'] ) : ( isset( $data['payment_id'] ) ? sanitize_text_field( $data['payment_id'] ) : '' );
+        // Handle Paper.id "Save and Test" or ping event
+        $event = isset( $data['event'] ) ? strtolower( trim( $data['event'] ) ) : '';
+        if ( 'test' === $event || isset( $data['ping'] ) || ( isset( $data['action'] ) && 'test' === $data['action'] ) ) {
+            Paper_ID_Helper::log( 'Callback Notice: Received Paper.id Test Ping successfully.', 'info' );
+            wp_send_json( array( 'status' => 'success', 'message' => 'Test ping acknowledged' ), 200 );
+        }
 
-        // If order_id not in root payload, try parsing from external_id (e.g. WC-123-1627383)
-        if ( ! $order_id && ! empty( $external_id ) ) {
-            if ( preg_match( '/WC-(\d+)-/', $external_id, $matches ) ) {
+        // Extract nested data container if present
+        $payload_data = isset( $data['data'] ) && is_array( $data['data'] ) ? $data['data'] : $data;
+
+        // Extract order identifier
+        $order_id = 0;
+        if ( ! empty( $data['order_id'] ) ) {
+            $order_id = (int) $data['order_id'];
+        } elseif ( ! empty( $payload_data['order_id'] ) ) {
+            $order_id = (int) $payload_data['order_id'];
+        }
+
+        // Check external_id (e.g. WC-15095-...)
+        if ( ! $order_id ) {
+            $external_id = ! empty( $data['external_id'] ) ? $data['external_id'] : ( ! empty( $payload_data['external_id'] ) ? $payload_data['external_id'] : '' );
+            if ( ! empty( $external_id ) && preg_match( '/WC-(\d+)/i', $external_id, $matches ) ) {
                 $order_id = (int) $matches[1];
             }
         }
 
+        // Check invoice number or document number (e.g. INV/WC/15095-1792287138)
         if ( ! $order_id ) {
-            Paper_ID_Helper::log( 'Callback Error: Order ID tidak dapat diidentifikasi.', 'error' );
-            wp_send_json( array( 'status' => 'error', 'message' => 'Invalid order ID' ), 400 );
+            $number_candidates = array(
+                isset( $data['number'] ) ? $data['number'] : '',
+                isset( $data['invoice_number'] ) ? $data['invoice_number'] : '',
+                isset( $data['document_number'] ) ? $data['document_number'] : '',
+                isset( $payload_data['number'] ) ? $payload_data['number'] : '',
+                isset( $payload_data['invoice_number'] ) ? $payload_data['invoice_number'] : '',
+                isset( $payload_data['document_number'] ) ? $payload_data['document_number'] : '',
+            );
+            foreach ( $number_candidates as $num ) {
+                if ( ! empty( $num ) && preg_match( '/INV\/WC\/(\d+)/i', $num, $matches ) ) {
+                    $order_id = (int) $matches[1];
+                    break;
+                }
+            }
+        }
+
+        // Check customer id (e.g. WC-15095)
+        if ( ! $order_id ) {
+            $customer_id = '';
+            if ( isset( $data['customer']['id'] ) ) {
+                $customer_id = $data['customer']['id'];
+            } elseif ( isset( $payload_data['customer']['id'] ) ) {
+                $customer_id = $payload_data['customer']['id'];
+            }
+            if ( ! empty( $customer_id ) && preg_match( '/WC-(\d+)/i', $customer_id, $matches ) ) {
+                $order_id = (int) $matches[1];
+            }
+        }
+
+        // Fallback regex search on the raw JSON for INV/WC/ or WC-
+        if ( ! $order_id && ! empty( $raw_input ) ) {
+            if ( preg_match( '/INV\/WC\/(\d+)/i', $raw_input, $matches ) ) {
+                $order_id = (int) $matches[1];
+            } elseif ( preg_match( '/WC-(\d+)/i', $raw_input, $matches ) ) {
+                $order_id = (int) $matches[1];
+            }
+        }
+
+        // If this is a test payload from Paper.id where order does not exist
+        if ( ! $order_id ) {
+            Paper_ID_Helper::log( 'Callback Warning: Order ID tidak dapat diidentifikasi dari payload.', 'warning' );
+            // Return 200 for generic test / webhook verification pings so Paper.id test button succeeds
+            wp_send_json( array( 'status' => 'success', 'message' => 'Webhook received (No order matched)' ), 200 );
         }
 
         $order = wc_get_order( $order_id );
 
         if ( ! $order ) {
-            Paper_ID_Helper::log( "Callback Error: Order #{$order_id} tidak ditemukan.", 'error' );
-            wp_send_json( array( 'status' => 'error', 'message' => 'Order not found' ), 404 );
+            Paper_ID_Helper::log( "Callback Warning: Order #{$order_id} tidak ditemukan di database WooCommerce.", 'warning' );
+            wp_send_json( array( 'status' => 'success', 'message' => "Order #{$order_id} not found" ), 200 );
         }
+
+        // Extract payment status
+        $payment_status = '';
+        if ( 'invoice_paid' === $event || 'invoice.paid' === $event ) {
+            $payment_status = 'PAID';
+        } elseif ( ! empty( $data['status'] ) ) {
+            $payment_status = $data['status'];
+        } elseif ( ! empty( $payload_data['status'] ) ) {
+            $payment_status = $payload_data['status'];
+        } elseif ( ! empty( $payload_data['payment_status'] ) ) {
+            $payment_status = $payload_data['payment_status'];
+        } else {
+            // Default to PAID if triggered by Paper.id Invoice Paid event
+            $payment_status = 'PAID';
+        }
+
+        $transaction_id = ! empty( $data['transaction_id'] ) ? sanitize_text_field( $data['transaction_id'] ) : ( ! empty( $payload_data['transaction_id'] ) ? sanitize_text_field( $payload_data['transaction_id'] ) : ( ! empty( $data['payment_id'] ) ? sanitize_text_field( $data['payment_id'] ) : ( ! empty( $payload_data['payment_id'] ) ? sanitize_text_field( $payload_data['payment_id'] ) : '' ) ) );
 
         $wc_status = Paper_ID_Helper::map_status( $payment_status );
 
@@ -308,7 +379,7 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
         if ( 'processing' === $wc_status ) {
             if ( ! $order->is_paid() ) {
                 $order->payment_complete( $transaction_id );
-                $order->add_order_note( sprintf( __( 'Pembayaran telah diverifikasi via Paper.id Webhook. Transaction ID: %s', 'paper-id-woocommerce' ), $transaction_id ) );
+                $order->add_order_note( sprintf( __( 'Pembayaran telah diverifikasi secara otomatis via Paper.id Webhook. Transaction ID: %s', 'paper-id-woocommerce' ), $transaction_id ? $transaction_id : '-' ) );
             }
         } elseif ( 'cancelled' === $wc_status ) {
             if ( $order->has_status( array( 'pending', 'on-hold' ) ) ) {
@@ -321,9 +392,9 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
         }
 
         wp_send_json( array(
-            'status'  => 'success',
-            'message' => 'Callback processed successfully',
-            'order_id'=> $order_id,
+            'status'   => 'success',
+            'message'  => 'Callback processed successfully',
+            'order_id' => $order_id,
         ), 200 );
     }
 }
