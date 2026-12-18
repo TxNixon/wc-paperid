@@ -198,7 +198,10 @@ class Paper_ID_API {
         Paper_ID_Helper::log( "Creating Payment Request for Order #{$order_id} (Amount: Rp " . number_format($amount, 0, ',', '.') . ")", 'info' );
 
         if ( $this->debug ) {
-            Paper_ID_Helper::log( 'Request Payload: ' . wp_json_encode( $payload ), 'info' );
+            // Never write API credentials to the log.
+            $log_payload = $payload;
+            unset( $log_payload['client_id'], $log_payload['client_secret'] );
+            Paper_ID_Helper::log( 'Request Payload: ' . wp_json_encode( $log_payload ), 'info' );
         }
 
         // 1. Try official Paper.id Open API: POST /api/v1/store-invoice
