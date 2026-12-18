@@ -12,6 +12,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
 
     /**
+     * Custom Header that Paper.id must send with every callback (set under Callback > Custom Headers).
+     */
+    const CALLBACK_TOKEN_HEADER = 'X-Paperid-Token';
+
+    /**
      * Environment mode.
      * @var string
      */
@@ -148,6 +153,15 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
                     esc_url( $callback_url )
                 ),
             ),
+            'callback_token' => array(
+                'title'       => __( 'Callback Token', 'paper-id-woocommerce' ),
+                'type'        => 'text',
+                'description' => sprintf(
+                    __( 'Wajib. Di Paper.id buka <strong>Callback &gt; Payment In &gt; Custom Headers</strong>, tambahkan header bernama <code>%s</code> dengan nilai token ini. Callback tanpa token yang cocok ditolak. Dibuat otomatis saat disimpan jika kosong.', 'paper-id-woocommerce' ),
+                    self::CALLBACK_TOKEN_HEADER
+                ),
+                'default'     => '',
+            ),
             'github_section' => array(
                 'title'       => __( 'GitHub Auto-Update Settings', 'paper-id-woocommerce' ),
                 'type'        => 'title',
@@ -185,6 +199,9 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
             $clean    = trim( preg_replace( '#^https?://github\.com/#i', '', $raw_repo ), '/' );
             $_POST['woocommerce_paper_id_github_repo'] = ! empty( $clean ) ? $clean : 'TxNixon/wc-paperid';
         }
+        $token_key = 'woocommerce_paper_id_callback_token';
+        $token     = isset( $_POST[ $token_key ] ) ? trim( sanitize_text_field( wp_unslash( $_POST[ $token_key ] ) ) ) : '';
+        $_POST[ $token_key ] = '' !== $token ? $token : wp_generate_password( 40, false, false );
         return parent::process_admin_options();
     }
 
@@ -264,6 +281,20 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
         // Always log incoming callback payload for troubleshooting
         Paper_ID_Helper::log( 'Incoming Callback Payload: ' . ( ! empty( $raw_input ) ? $raw_input : wp_json_encode( $_POST ) ), 'info' );
 
+        // Only Paper.id knows the callback token (sent as a Custom Header). Reject everything else,
+        // otherwise anyone who knows this URL could mark orders as paid.
+        $expected_token = (string) $this->get_option( 'callback_token', '' );
+        $sent_token     = isset( $_SERVER['HTTP_X_PAPERID_TOKEN'] ) ? trim( wp_unslash( $_SERVER['HTTP_X_PAPERID_TOKEN'] ) ) : '';
+
+        if ( '' === $expected_token ) {
+            Paper_ID_Helper::log( 'Callback Rejected: Callback Token belum diatur di pengaturan plugin.', 'error' );
+            wp_send_json( array( 'status' => 'error', 'message' => 'Callback token not configured' ), 403 );
+        }
+        if ( '' === $sent_token || ! hash_equals( $expected_token, $sent_token ) ) {
+            Paper_ID_Helper::log( 'Callback Rejected: header ' . self::CALLBACK_TOKEN_HEADER . ' tidak ada atau tidak cocok.', 'error' );
+            wp_send_json( array( 'status' => 'error', 'message' => 'Invalid callback token' ), 401 );
+        }
+
         $data = json_decode( $raw_input, true );
 
         if ( empty( $data ) && ! empty( $_POST ) ) {
@@ -277,7 +308,8 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
 
         // Handle Paper.id "Save and Test" or ping event
         $event = isset( $data['event'] ) ? strtolower( trim( $data['event'] ) ) : '';
-        if ( 'test' === $event || isset( $data['ping'] ) || ( isset( $data['action'] ) && 'test' === $data['action'] ) ) {
+        $is_test = ! empty( $data['is_test'] ) && 'false' !== $data['is_test'];
+        if ( $is_test || 'test' === $event || isset( $data['ping'] ) || ( isset( $data['action'] ) && 'test' === $data['action'] ) ) {
             Paper_ID_Helper::log( 'Callback Notice: Received Paper.id Test Ping successfully.', 'info' );
             wp_send_json( array( 'status' => 'success', 'message' => 'Test ping acknowledged' ), 200 );
         }
@@ -332,11 +364,10 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
             }
         }
 
-        // Fallback regex search on the raw JSON for INV/WC/ or WC-
+        // Fallback: search the raw JSON for our own invoice number format (INV/WC/<order>-<time>).
+        // A loose "WC-<n>" match is not used: any text with that shape would pick an order.
         if ( ! $order_id && ! empty( $raw_input ) ) {
-            if ( preg_match( '/INV\/WC\/(\d+)/i', $raw_input, $matches ) ) {
-                $order_id = (int) $matches[1];
-            } elseif ( preg_match( '/WC-(\d+)/i', $raw_input, $matches ) ) {
+            if ( preg_match( '/INV\\\\?\/WC\\\\?\/(\d+)-\d+/i', $raw_input, $matches ) ) {
                 $order_id = (int) $matches[1];
             }
         }
@@ -355,19 +386,31 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
             wp_send_json( array( 'status' => 'success', 'message' => "Order #{$order_id} not found" ), 200 );
         }
 
-        // Extract payment status
+        if ( $this->id !== $order->get_payment_method() ) {
+            Paper_ID_Helper::log( "Callback Ignored: Order #{$order_id} tidak memakai metode pembayaran Paper.id.", 'warning' );
+            wp_send_json( array( 'status' => 'success', 'message' => 'Order not paid via Paper.id' ), 200 );
+        }
+
+        // Extract payment status. Only an explicit status counts: a callback without one changes nothing.
         $payment_status = '';
         if ( 'invoice_paid' === $event || 'invoice.paid' === $event ) {
             $payment_status = 'PAID';
-        } elseif ( ! empty( $data['status'] ) ) {
-            $payment_status = $data['status'];
-        } elseif ( ! empty( $payload_data['status'] ) ) {
-            $payment_status = $payload_data['status'];
-        } elseif ( ! empty( $payload_data['payment_status'] ) ) {
-            $payment_status = $payload_data['payment_status'];
         } else {
-            // Default to PAID if triggered by Paper.id Invoice Paid event
-            $payment_status = 'PAID';
+            foreach ( array( 'transaction_status', 'status', 'payment_status' ) as $key ) {
+                if ( ! empty( $data[ $key ] ) && is_string( $data[ $key ] ) ) {
+                    $payment_status = $data[ $key ];
+                    break;
+                }
+                if ( ! empty( $payload_data[ $key ] ) && is_string( $payload_data[ $key ] ) ) {
+                    $payment_status = $payload_data[ $key ];
+                    break;
+                }
+            }
+        }
+
+        if ( '' === $payment_status ) {
+            Paper_ID_Helper::log( "Callback Ignored: status pembayaran tidak ada di payload untuk Order #{$order_id}.", 'warning' );
+            wp_send_json( array( 'status' => 'success', 'message' => 'No payment status in payload' ), 200 );
         }
 
         $transaction_id = ! empty( $data['transaction_id'] ) ? sanitize_text_field( $data['transaction_id'] ) : ( ! empty( $payload_data['transaction_id'] ) ? sanitize_text_field( $payload_data['transaction_id'] ) : ( ! empty( $data['payment_id'] ) ? sanitize_text_field( $data['payment_id'] ) : ( ! empty( $payload_data['payment_id'] ) ? sanitize_text_field( $payload_data['payment_id'] ) : '' ) ) );
