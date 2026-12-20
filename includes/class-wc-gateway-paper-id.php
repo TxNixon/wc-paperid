@@ -455,6 +455,18 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
 
         Paper_ID_Helper::log( "Processing Callback for Order #{$order_id}. Paper Status: {$payment_status} -> WC Status: {$wc_status}", 'info' );
 
+        // Channel the buyer actually paid with (payment_info.method + payment_info.channel), e.g. qris/qris,
+        // bank_transfer/bni, credit_card/VISA, mitra_pembayaran_digital/tokopedia.
+        $pay_method    = isset( $payment_info['method'] ) && is_string( $payment_info['method'] ) ? sanitize_text_field( $payment_info['method'] ) : '';
+        $pay_channel   = isset( $payment_info['channel'] ) && is_string( $payment_info['channel'] ) ? sanitize_text_field( $payment_info['channel'] ) : '';
+        $channel_label = Paper_ID_Helper::payment_channel_label( $pay_method, $pay_channel );
+        if ( 'processing' === $wc_status && '' !== $channel_label ) {
+            $order->update_meta_data( '_paper_id_payment_method', $pay_method );
+            $order->update_meta_data( '_paper_id_payment_channel', $pay_channel );
+            $order->update_meta_data( '_paper_id_payment_channel_label', $channel_label );
+            $order->save();
+        }
+
         // An invoice amount that differs from the order total is never auto-approved.
         $order_total = (int) round( (float) $order->get_total() );
         if ( 'processing' === $wc_status && null !== $paid_amount && abs( (int) round( $paid_amount ) - $order_total ) > 1 ) {
@@ -469,7 +481,7 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
         if ( 'processing' === $wc_status ) {
             if ( ! $order->is_paid() ) {
                 $order->payment_complete( $transaction_id );
-                $order->add_order_note( sprintf( __( 'Pembayaran telah diverifikasi secara otomatis via Paper.id Webhook. Transaction ID: %s', 'paper-id-woocommerce' ), $transaction_id ? $transaction_id : '-' ) );
+                $order->add_order_note( sprintf( __( 'Pembayaran telah diverifikasi secara otomatis via Paper.id Webhook. Dibayar dengan: %1$s. Transaction ID: %2$s', 'paper-id-woocommerce' ), $channel_label ? $channel_label : '-', $transaction_id ? $transaction_id : '-' ) );
             }
         } elseif ( 'cancelled' === $wc_status ) {
             if ( $order->has_status( array( 'pending', 'on-hold' ) ) ) {
