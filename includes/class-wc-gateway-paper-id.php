@@ -70,6 +70,23 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
     }
 
     /**
+     * Checkout logo: the official Paper.id logo (from paper.id) at a fixed height, so the theme
+     * cannot stretch it.
+     *
+     * @return string
+     */
+    public function get_icon() {
+        if ( ! $this->icon ) {
+            return parent::get_icon();
+        }
+        $icon = sprintf(
+            '<img src="%s" alt="Paper.id" width="106" height="36" style="height:36px;width:auto;max-width:100%%;" />',
+            esc_url( WC_HTTPS::force_https_url( $this->icon ) )
+        );
+        return apply_filters( 'woocommerce_gateway_icon', $icon, $this->id );
+    }
+
+    /**
      * Initialize Gateway Settings Form Fields.
      */
     public function init_form_fields() {
