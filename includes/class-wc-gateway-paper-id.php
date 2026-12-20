@@ -81,7 +81,8 @@ class WC_Gateway_Paper_ID extends WC_Payment_Gateway {
         }
         $icon = sprintf(
             '<img src="%s" alt="Paper.id" width="106" height="36" style="height:36px;width:auto;max-width:100%%;" />',
-            esc_url( WC_HTTPS::force_https_url( $this->icon ) )
+            // ?ver= so browsers drop a cached old logo: the server caches images for years.
+            esc_url( add_query_arg( 'ver', PAPER_ID_WC_VERSION, WC_HTTPS::force_https_url( $this->icon ) ) )
         );
         return apply_filters( 'woocommerce_gateway_icon', $icon, $this->id );
     }

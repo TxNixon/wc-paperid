@@ -4,7 +4,7 @@ Tags: woocommerce, payment gateway, paper.id, credit card, qris, indonesia
 Requires at least: 5.0
 Tested up to: 6.5
 Requires PHP: 7.4
-Stable tag: 1.1.7
+Stable tag: 1.1.8
 License: GPLv2 or later
 
 Integrasi resmi & mudah untuk menerima pembayaran Kartu Kredit, QRIS, Virtual Account, dan E-Wallet melalui Paper.id di toko WooCommerce Anda.
@@ -31,6 +31,9 @@ Plugin ini mengintegrasikan layanan **Paper.id Open API** ke dalam WooCommerce. 
 7. Simpan perubahan.
 
 == Changelog ==
+
+= 1.1.8 =
+* URL logo checkout membawa ?ver=<versi plugin>, supaya browser tidak terus memakai logo lama dari cache.
 
 = 1.1.7 =
 * Hapus paper-icon.svg (gambar tiruan logo, tidak dipakai).
